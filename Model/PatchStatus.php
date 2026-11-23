@@ -4,6 +4,8 @@ namespace Swissup\Core\Model;
 
 use Magento\Framework\App\CacheInterface;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Exception\RuntimeException as ProcessRuntimeException;
 use Symfony\Component\Process\PhpExecutableFinder;
 use Symfony\Component\Process\Process;
 
@@ -203,9 +205,25 @@ class PatchStatus
             ));
         }
 
-        $process = new Process([$this->getPhpBinary(), $tool, '--root=' . BP, '--format=json'], BP);
-        $process->setTimeout(120);
-        $process->run();
+        $binaries = $this->getPhpBinaries();
+        foreach ($binaries as $php) {
+            $process = new Process([$php, $tool, '--root=' . BP, '--format=json'], BP);
+            $process->setTimeout(10);
+
+            try {
+                $process->run();
+            } catch (ProcessRuntimeException $e) {
+                if ($e instanceof ProcessTimedOutException || $php === end($binaries)) {
+                    throw $e;
+                }
+
+                continue;
+            }
+
+            if ($process->getExitCode() !== 127) {
+                break;
+            }
+        }
 
         $data = json_decode($process->getOutput(), true);
 
@@ -232,17 +250,23 @@ class PatchStatus
             + array_fill_keys($data['applied_patches'] ?? [], 'applied');
     }
 
-    private function getPhpBinary()
+    /**
+     * The FPM process knows only its own bin dir; a PATH lookup may find another PHP version
+     */
+    private function getPhpBinaries(): array
     {
-        $php = PHP_BINDIR . '/php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+        $binaries = PHP_SAPI === 'cli' ? [] : [
+            PHP_BINDIR . '/php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION,
+            PHP_BINDIR . '/php',
+        ];
 
         try {
-            $isExecutable = PHP_SAPI !== 'cli' && is_executable($php);
+            $binaries[] = (new PhpExecutableFinder())->find(false) ?: 'php';
         } catch (\Exception $e) {
             // open_basedir restriction warning, turned into exception by magento
-            $isExecutable = false;
+            $binaries[] = 'php';
         }
 
-        return $isExecutable ? $php : ((new PhpExecutableFinder())->find(false) ?: 'php');
+        return array_unique($binaries);
     }
 }
